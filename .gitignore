@@ -1,0 +1,14 @@
+*.aux
+*.bbl
+*.blg
+*.log
+*.out
+*.fls
+*.fdb_latexmk
+*.synctex.gz
+paper.pdf
+conference_101719.*
+fig1.png
+IEEEtran_HOWTO.pdf
+PROJECT_DETAILS.md
+.DS_Store

@@ -1,0 +1,390 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{algorithm}
+\usepackage{algorithmic}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{url}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,calc}
+\def\BibTeX{{\rm B\kern-.05em{\sc i\kern-.025em b}\kern-.08em
+    T\kern-.1667em\lower.7ex\hbox{E}\kern-.125emX}}
+\hyphenation{Gauss-ians}
+
+\begin{document}
+
+\title{Resource-Pressure-Aware Adaptive Rendering for 3D Gaussian Splatting on Memory-Constrained Devices}
+
+\author{\IEEEauthorblockN{1\textsuperscript{st} Author Name}
+\IEEEauthorblockA{\textit{Department} \\
+\textit{Institution}\\
+City, Country \\
+email}
+\and
+\IEEEauthorblockN{2\textsuperscript{nd} Author Name}
+\IEEEauthorblockA{\textit{Department} \\
+\textit{Institution}\\
+City, Country \\
+email}
+\and
+\IEEEauthorblockN{3\textsuperscript{rd} Author Name}
+\IEEEauthorblockA{\textit{Department} \\
+\textit{Institution}\\
+City, Country \\
+email}
+\and
+\IEEEauthorblockN{4\textsuperscript{th} Author Name}
+\IEEEauthorblockA{\textit{Department} \\
+\textit{Institution}\\
+City, Country \\
+email}
+}
+
+\maketitle
+
+\begin{abstract}
+3D Gaussian Splatting (3DGS) renders photorealistic scenes from millions of Gaussian primitives, and a full-detail scene can occupy several gigabytes of GPU memory. Existing ways of reducing detail are fixed ahead of time or are driven by something other than the device: offline compression, network-driven streaming, view-dependent level of detail (LOD), or a developer-set budget. We present a resource-pressure-aware 3DGS renderer that measures the state of the device while it runs (GPU memory headroom, system memory pressure, thermal and power state, with render time as a supporting input) and raises or lowers the number of Gaussians it renders and keeps resident, in real time. A scene is reordered offline by importance so that a lower detail tier is simply the first $N$ Gaussians. A Rust resource monitor samples the operating system every 100~ms, and a C++ decision policy with hysteresis, called over a foreign-function interface, selects one of seven tiers. Evicted Gaussians are released from GPU memory rather than merely skipped. We implement the system on top of the open-source Brush renderer and evaluate it on an Apple M5 with 16~GB of unified memory, using two Mip-NeRF~360 scenes (bonsai, 1.24\,M Gaussians; bicycle, 6.13\,M). Under induced system-memory pressure the policy reduced GPU memory use by 50.7\% on bonsai and 87.2\% on bicycle relative to full detail, and returned to full detail 8.6~s and 17.8~s after the pressure ended, at a measured quality cost. We also report what the evidence does not show: on this device the full-detail baseline never stuttered under the pressure we could induce, the thermal and power paths were not exercised, and the policy overreacted once on the larger scene. To our knowledge, this is the first 3DGS renderer that adapts its Gaussian budget or LOD tier at runtime to measured device state, rather than to viewpoint, network bandwidth, or a fixed developer-set budget.
+\end{abstract}
+
+\begin{IEEEkeywords}
+3D Gaussian Splatting, level of detail, adaptive rendering, resource-constrained devices, GPU memory, runtime control
+\end{IEEEkeywords}
+
+\section{Introduction}
+3D Gaussian Splatting (3DGS)~\cite{kerbl3dgs} represents a scene as millions of anisotropic Gaussians that are rasterised in real time. The quality is high, but so is the footprint: the bicycle scene used in this paper has 6.13 million Gaussians and occupies about 1.9~GB of GPU memory in a half-resolution headless render and about 3.5~GB in our live viewer. Laptops, headsets, phones and older GPUs are far less able to hold such scenes than the workstation GPUs on which 3DGS is usually shown, and the memory available to a renderer on such a device is not constant: other applications allocate and release memory, and sustained load changes thermal state and clock speed.
+
+The existing ways to reduce the cost of a 3DGS scene do not respond to this. Compression methods shrink the stored scene once, offline~\cite{fan2024lightgaussian,bagdasarian2024zip}. Streaming systems choose what to send according to network bandwidth~\cite{shi2025lapisgs,yin2026cags,talha2026splatstream}. Distance- and view-based LOD methods choose detail from the camera~\cite{ren2025octreegs,kerbl2024hier,kulhanek2025lodge}. Budget-based methods cap the Gaussian count or the memory at a number set by the developer or fixed per device class~\cite{seo2025flod,artioli2026moqsplat,milef2025clod}. In every case the decision is made from the content, the camera or the network, or in advance, and not from the state that the device is actually in when the frame is rendered.
+
+This paper asks whether a 3DGS renderer can instead close the loop on the device itself. We build a renderer that measures GPU memory headroom, system memory pressure, thermal and power state, and render time, and uses them to move between detail tiers while the scene is being viewed. We call this \emph{resource-pressure-aware} rendering. It is deliberately not network-adaptive or visibility-adaptive; that distinction is the point of the work.
+
+Our contributions are:
+\begin{itemize}
+\item A closed-loop controller that maps measured device state to a 3DGS detail tier at runtime. It consists of a cross-platform-by-design resource monitor (implemented and measured on macOS) and a hysteresis-based decision policy with a documented, unit-tested state machine (Section~\ref{sec:policy}).
+\item A tiering mechanism built on an importance-ordered scene, in which a lower tier is the first $N$ Gaussians, and in which dropped Gaussians are actually evicted from GPU memory. We show that merely drawing fewer Gaussians does not reduce memory, whereas eviction does (Section~\ref{sec:tiers}).
+\item An explicit definition of ``GPU memory headroom'' on unified-memory hardware, where there is no dedicated VRAM (Section~\ref{sec:monitor}).
+\item A baseline suite implemented in the same renderer and sharing the same eviction path: fixed detail, a static per-device tier, distance-based LOD, a fixed memory budget, and a thermal-warning step-down, each imitating a family of prior work (Section~\ref{sec:baselines}).
+\item An honest evaluation on one device and two scenes, including the results that do \emph{not} favour the method (Sections~\ref{sec:results} and~\ref{sec:limits}).
+\end{itemize}
+
+The claim we make is narrow. To our knowledge, this is the first 3DGS renderer that adapts its Gaussian budget or LOD tier at runtime to measured device state (available GPU memory, thermal/throttle status, and power state), rather than to viewpoint, network bandwidth, or a fixed developer-set budget. We do \emph{not} claim to be the first thermal-aware adaptive rendering or LOD scheme in general: game engines~\cite{unityap} and patents~\cite{patent10491711} already adapt detail to device temperature for meshes and video. Our evidence supports a memory-saving result on one Apple Silicon device; it does not support claims about smoothness, thermal adaptation, or other hardware (Section~\ref{sec:limits}).
+
+\section{Related Work}
+\label{sec:related}
+We group the literature by what the detail decision adapts to. Table~\ref{tab:related} summarises the closest work. The literature check behind this section was completed on 28~September 2026; it covered 2024--2026 3DGS and NeRF papers and found none that changes the Gaussian count or LOD tier at runtime in response to measured free GPU memory, thermal state or battery state.
+
+\begin{table*}[t]
+\centering
+\caption{Closest related work, by what the detail decision adapts to. ``Runtime'' means the decision changes while rendering.}
+\label{tab:related}
+\small
+\begin{tabular}{@{}p{6.3cm}p{2.3cm}p{4.6cm}p{3.6cm}@{}}
+\toprule
+Method & Runtime? & Signal used & Budget source \\
+\midrule
+Splats under Pressure~\cite{tajwar2026pressure} & No & none (GPU tiers emulated by power/clock caps) & hand-chosen LOD tier \\
+LapisGS~\cite{shi2025lapisgs}, CAGS~\cite{yin2026cags}, SplatStream~\cite{talha2026splatstream} & Yes & network bandwidth & layers built offline \\
+Octree-GS~\cite{ren2025octreegs}, Hierarchical 3DGS~\cite{kerbl2024hier}, LODGE~\cite{kulhanek2025lodge} & Yes & camera distance / view & geometry-driven \\
+Voyager~\cite{liu2025voyager}, Atlas~\cite{zhu2026atlas} & Yes & camera pose, demand paging & predefined projected-size threshold \\
+FLoD~\cite{seo2025flod} & No (per device) & hardware memory class & static per-device level \\
+MoQSplat~\cite{artioli2026moqsplat} & Yes & 6-DoF pose priority, network & fixed VRAM budget $M_{\max}$ \\
+GaussAnything~\cite{maliukov2026gaussanything} & Update pacing only & display (frame-time) slack & fixed $M=200{,}000$ \\
+CLoD (Milef et al.)~\cite{milef2025clod} & Unclear & distance, foveation, ``budget-based'' & user-set $N$ \\
+PowerGS~\cite{lin2025powergs} & No (offline) & modelled power & offline optimisation \\
+Mobile-GS~\cite{du2026mobilegs} & No & none (measures throttling) & fixed \\
+Unity Adaptive Performance~\cite{unityap} & Yes & thermal warning level and trend & engine scalers (meshes) \\
+\textbf{Ours} & \textbf{Yes} & \textbf{GPU/system memory, thermal, power; render time (supporting)} & \textbf{live device state} \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\subsection{Compression}
+LightGaussian~\cite{fan2024lightgaussian} and the methods surveyed in~\cite{bagdasarian2024zip} reduce the stored size of a scene offline, once, before it runs. They adapt to nothing at runtime. We do not propose compression: our system consumes an existing scene and could be combined with a compressed representation.
+
+\subsection{The seed work: Splats under Pressure}
+Tajwar et al.~\cite{tajwar2026pressure} emulate four GPU classes on one RTX~4090 using power and clock limits and measure frame rate, memory and power at four hand-picked LOD tiers (0.58--3.45\,M Gaussians). An emulated RTX~3050 drops from 45.8~FPS at 0.58\,M Gaussians to 19.7~FPS at 3.45\,M. Their LOD is chosen by hand, all layers are pre-loaded, and they call for future work on LOD prediction. Nothing adapts at runtime, so this is our motivation but not our method.
+
+\subsection{Network- and visibility-adaptive streaming and LOD}
+LapisGS~\cite{shi2025lapisgs}, CAGS~\cite{yin2026cags} and SplatStream~\cite{talha2026splatstream} choose layers according to network bandwidth. Octree-GS~\cite{ren2025octreegs}, Hierarchical 3DGS~\cite{kerbl2024hier}, LODGE~\cite{kulhanek2025lodge}, Voyager~\cite{liu2025voyager}, Atlas~\cite{zhu2026atlas} and the out-of-core system of Windisch et al.~\cite{windisch2026lod} choose detail from the camera, projected size or visibility; VRSplat~\cite{tu2025vrsplat} uses gaze. Some of these target memory-constrained devices, but none reads a device-state signal. Windisch et al.\ note that rendering ``remains fundamentally limited by GPU memory, as all visible chunks must reside in VRAM simultaneously''.
+
+\subsection{Fixed-budget and device-tier methods}
+These are the closest competitors. FLoD~\cite{seo2025flod} lets a user render at a level chosen for the hardware memory class (demonstrated on a 2~GB laptop GPU), but the level is chosen once per device. MoQSplat~\cite{artioli2026moqsplat} evicts enhancement layers when the splat footprint passes $0.9\,M_{\max}$, but $M_{\max}$ is a fixed budget and the device's free memory is never queried. GaussAnything~\cite{maliukov2026gaussanything} adapts its per-frame work allowance to recent display slack, but the Gaussian budget stays fixed; this is why we demote frame time to a supporting input. Milef et al.~\cite{milef2025clod} order splats so that any LOD is the first $N$ splats and mention budget-based rendering; the $N$ appears to be user-set (we did not read the full text of the budget-based section). RAVE~\cite{tran2025rave} selects a rate per deployment. NeRFlex~\cite{wang2025nerflex} is resource-aware but configures offline.
+
+\subsection{Power, thermal and mobile rendering}
+PowerGS~\cite{lin2025powergs} minimises modelled display and rendering power offline. Mobile-GS~\cite{du2026mobilegs} reports that a Snapdragon 8~Gen~3 falls from 127~FPS at cold start to 74~FPS at thermally throttled steady state, and does not adapt to it; WebSplatter~\cite{han2026websplatter} lowers memory statically to avoid browser crashes. Outside 3DGS, thermal adaptation is established: Unity Adaptive Performance changes scalers including LOD bias from the device thermal warning level and trend~\cite{unityap}; US Patent 10,491,711 selects virtual-reality video quality from monitored device temperature~\cite{patent10491711}; and Prakash et al.\ manage CPU--GPU frequency under a thermal constraint~\cite{prakash2016thermal}. Bhat et al.\ show that throttling cuts one game from 35 to 23~FPS (34\%) on a commercial phone~\cite{bhat2019power}. These works set the bar for the mechanism; what is new here is applying it to a 3DGS representation, and driving it from live memory state.
+
+\section{System Design}
+\label{sec:system}
+The system has four parts built around the open-source Brush renderer~\cite{brush}, which is written in Rust on wgpu and Burn and runs on Metal, Vulkan and DX12: an offline importance-ordering tool, a resource monitor, a decision policy, and the renderer integration, which also contains the baseline modes. Fig.~\ref{fig:arch} shows the data flow. We treat Brush as a dependency and change it only for instrumentation and detail control (948 inserted lines in 11 files, plus one upstream bug fix described in Section~\ref{sec:setup}).
+
+\begin{figure}[t]
+\centering
+\resizebox{\columnwidth}{!}{%
+\begin{tikzpicture}[font=\scriptsize,
+ box/.style={draw,rounded corners=1pt,align=center,minimum height=0.8cm,inner sep=3pt},
+ arr/.style={-{Stealth[length=1.6mm]},thick}]
+\node[box,fill=gray!15] (os) {OS / driver APIs\\Metal budget \& alloc, memory pressure,\\thermal, battery, low-power};
+\node[box,fill=blue!8,below=0.55cm of os] (mon) {Resource monitor (Rust)\\100 ms samples + renderer-reported\\render time, splat count, allocator use};
+\node[box,fill=red!8,below=0.55cm of mon] (pol) {Decision policy (C++, FFI)\\hysteresis state machine\\$\rightarrow$ tier $k$, fraction $\varphi_k$};
+\node[box,fill=green!8,below=0.55cm of pol] (ctl) {Detail controller (Brush UI thread)\\$n=\lceil \varphi_k N\rceil$ \; $\rightarrow$ apply job};
+\node[box,fill=green!8,right=0.9cm of ctl] (wk) {Worker thread\\CPU copy $\rightarrow$ upload first $n$\\swap slot, free GPU pages};
+\node[box,fill=yellow!15,above=0.55cm of wk] (rend) {Render actor\\renders first $n$ Gaussians\\reports render time};
+\node[box,fill=yellow!15,above=0.55cm of rend] (ply) {Importance-ordered\\\texttt{.ply} (offline)};
+\draw[arr] (os)--(mon);
+\draw[arr] (mon)--(pol) node[midway,right]{sample};
+\draw[arr] (pol)--(ctl);
+\draw[arr] (ctl)--(wk);
+\draw[arr] (wk)--(rend);
+\draw[arr] (ply)--(rend);
+\draw[arr] (rend.west) -- ++(-0.35,0) |- (mon.east) node[pos=0.25,right,align=left]{};
+\end{tikzpicture}}
+\caption{System architecture. The policy is stepped once per monitor sample (100~ms). A lower tier is both drawn and evicted from GPU memory.}
+\label{fig:arch}
+\end{figure}
+
+\subsection{Importance-ordered detail tiers}
+\label{sec:tiers}
+A detail tier is defined as the first $N_k=\lceil \varphi_k N\rceil$ Gaussians of an importance-ordered scene of $N$ Gaussians, with fractions $\varphi=[1.00,0.75,0.50,0.35,0.25,0.15,0.10]$ for tiers $0$--$6$. Switching tier is a truncation; no retraining, second model or per-frame culling is needed. The ordering is computed once offline by sorting on the score
+\begin{equation}
+s_i=\sigma(\alpha_i)\cdot\operatorname{clip}\!\big(V_i/V_{p90},0,1\big)^{\beta},\quad V_i=\textstyle\prod_{j=1}^{3}e^{s_{ij}},
+\end{equation}
+where $\alpha_i$ is the raw opacity, $s_{ij}$ the log-scales, $V_{p90}$ the 90th percentile of $V$, and $\beta$ weights volume. The score is view-independent and inspired by LightGaussian~\cite{fan2024lightgaussian} without its per-view hit counts. We use $\beta=0$ (opacity only), which performed best (Section~\ref{sec:ordering}).
+
+\emph{Eviction.} Drawing only the first $N_k$ Gaussians does not free memory, because the unused rows stay resident. The controller therefore keeps a CPU copy of the full scene, uploads only rows $0..N_k$ in 64k-row chunks (whole-scene transfers leave scene-sized staging buffers on the device), swaps the smaller tensors into the scene slot so that the full-size tensors are dropped, waits 300~ms for them to be released, and asks the allocator to return its pages. The controller runs on a worker thread so the UI is not blocked. Tier-switch (upload) times printed by the renderer were 1--393~ms on bonsai (median 15~ms over 59 swaps) and 5--1094~ms on bicycle (median 346~ms over 12 swaps); these come from log lines, not a controlled measurement.
+
+\subsection{Resource monitor}
+\label{sec:monitor}
+The monitor is a Rust crate with a dedicated thread that samples the operating system every 100~ms (configurable) and also averages values pushed by the renderer over each interval. Every signal is optional; a value a platform cannot provide is logged as empty and never guessed. Table~\ref{tab:signals} lists the signals and their macOS sources. The same crate contains a Windows backend (DXGI video-memory budget and usage, NVML thermal throttle reasons, system power status) that we wrote but never compiled or ran; all results here are from the macOS backend.
+
+\begin{table}[t]
+\centering
+\caption{Signals read by the monitor (macOS backend).}
+\label{tab:signals}
+\small
+\begin{tabular}{@{}p{2.6cm}p{5.4cm}@{}}
+\toprule
+Signal & Source \\
+\midrule
+GPU allocation, budget & Metal \texttt{currentAllocatedSize}, \texttt{recommendedMaxWorkingSetSize} \\
+System memory pressure, free \% & \texttt{sysctl} memorystatus pressure level and free-memory level \\
+Thermal state (0--3) & \texttt{NSProcessInfo thermalState} \\
+Low-power mode, battery & \texttt{NSProcessInfo}, IOKit power sources \\
+Render time & renderer: splat fetch to image readback \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\emph{GPU memory headroom on unified memory.} Apple Silicon has no dedicated VRAM, so we define
+\begin{equation}
+\text{headroom}=B-A,
+\end{equation}
+where $B$ is Metal's \texttt{recommendedMaxWorkingSetSize} and $A$ its \texttt{currentAllocatedSize}: the amount this process can still allocate on the GPU before Metal reports that performance may degrade. The policy uses it as a fraction of the budget. It counts only this process's allocations, so other applications using the shared memory do not change it; for this reason the system-wide free-memory percentage and memory-pressure level are logged and used alongside it. On the 16~GB test machine the budget is 12.71~GB. The monitor also opts the process out of macOS App Nap, which we found throttled the renderer about 30~s after it lost focus (render time rising from 1.7 to 30~ms) and would otherwise distort every measurement.
+
+\emph{Render time versus frame time.} The policy's frame-time input is the render time (render plus readback) and not the UI frame time, because the latter is dominated by vertical sync and the compositor and hides the renderer's real cost.
+
+\subsection{Decision policy}
+\label{sec:policy}
+The policy is a C++17 library with a C API, called from Rust through FFI, so that it is a standalone module that can be tested without the renderer (24 doctest cases plus 5 Rust FFI tests). One call takes one monitor sample and returns a tier. Unknown signals contribute nothing. The default constants are in Table~\ref{tab:constants}; they are first guesses and were not calibrated against benchmark runs.
+
+\begin{table}[t]
+\centering
+\caption{Policy constants (one step $=100$~ms). Fractions of budget or percent of system memory.}
+\label{tab:constants}
+\small
+\begin{tabular}{@{}p{5.2cm}p{2.8cm}@{}}
+\toprule
+Constant & Value \\
+\midrule
+GPU headroom: critical / pressure / upgrade-ok & $<3\%$ / $<10\%$ / $>20\%$ \\
+System free memory: critical / pressure / upgrade-ok & $<5\%$ / $<15\%$ / $>25\%$ \\
+Render time: slow / fast / severe & $>16.7$ / $<12$ / $>25.05$ ms \\
+Render-time EMA weight $\alpha$; warm-up samples & 0.1; 10 \\
+Low-battery threshold; power cap tier & $\le20\%$; tier 2 \\
+System-memory floor tier $k_{\text{floor}}$ & 3 (35\%) \\
+Down hold $H_{\downarrow}$; min dwell $D_{\min}$ & 3; 5 steps \\
+Up hold $H_{\uparrow}$ (before backoff) & 30 steps (3~s) \\
+Flap window; max backoff; backoff decay & 50 steps; $8\times$; 300 steps \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\emph{Assessment.} Each step classifies the inputs into critical conditions, pressure reasons that push detail down, and blocking reasons that prevent an upgrade. GPU headroom below 3\% of the budget is critical and below 10\% is pressure. System memory is critical at pressure level 4 or $<5\%$ free, pressure at level $\ge2$ or $<15\%$ free. Thermal state ``critical'' is critical and ``serious'' is pressure; ``fair'' is pressure only together with a smoothed render time above 16.7~ms, because in our single sustained run (Section~\ref{sec:thermal}) render time rose while macOS reported only ``fair''. A smoothed render time above $1.5\times16.7$~ms is pressure on its own. Low-power mode, or being on battery at $\le20\%$, caps detail at tier~2 immediately.
+
+\emph{Hysteresis.} Algorithm~\ref{alg:policy} gives the state machine. A non-critical downgrade needs pressure on three consecutive samples and 0.5~s since the last change. A critical reading drops two tiers. An upgrade needs every signal clear for 3~s. Readings between the low and high thresholds hold the current tier. If a downgrade follows an upgrade within 5~s, the upgrade hold doubles (up to $8\times$) and decays after 30~s without change, to avoid oscillation. Finally, system-memory pressure \emph{alone} is not allowed to go below tier~3 (35\%): when another process holds the memory, evicting the renderer's own Gaussians cannot clear the pressure and would only cost quality. GPU headroom, thermal, render time and critical readings may still reach tier~6.
+
+\begin{algorithm}[t]
+\caption{Tier selection, one call per monitor sample}
+\label{alg:policy}
+\begin{algorithmic}[1]
+\small
+\STATE update smoothed render time $e$ (EMA, after warm-up)
+\STATE $(\text{crit},P,B,\text{capped})\leftarrow\textsc{Assess}(r,e)$
+\STATE $\text{dwell}\mathrel{+}=1$;\; $k_{\min}\leftarrow$ capped ? $k_{\text{power}}$ : 0;\; $k'\leftarrow k$
+\IF{crit}
+  \STATE $c_\uparrow\leftarrow0$; $c_\downarrow\mathrel{+}=1$;\; \textbf{if} dwell $\ge H_\downarrow$ \textbf{then} $k'\leftarrow k+2$
+\ELSIF{$P\neq\emptyset$ \textbf{and not} ($P=\{\text{sysmem}\}\wedge k\ge k_{\text{floor}}$)}
+  \STATE $c_\uparrow\leftarrow0$; $c_\downarrow\mathrel{+}=1$;\; \textbf{if} $c_\downarrow\ge H_\downarrow\wedge$ dwell $\ge D_{\min}$ \textbf{then} $k'\leftarrow k+1$
+\ELSIF{$P\neq\emptyset$}
+  \STATE $c_\downarrow\leftarrow0$; $c_\uparrow\leftarrow0$ \hfill $\triangleright$ at system-memory floor
+\ELSIF{$B=\emptyset$}
+  \STATE $c_\downarrow\leftarrow0$; $c_\uparrow\mathrel{+}=1$;\; \textbf{if} $c_\uparrow\ge H_\uparrow b\wedge$ dwell $\ge D_{\min}$ \textbf{then} $k'\leftarrow k-1$
+\ELSE
+  \STATE $c_\downarrow\leftarrow0$; $c_\uparrow\leftarrow0$ \hfill $\triangleright$ hysteresis band: hold
+\ENDIF
+\STATE $k'\leftarrow\operatorname{clamp}(k',k_{\min},K-1)$
+\STATE \textbf{if} $k'>k$ and steps since last upgrade $\le W_{\text{flap}}$ \textbf{then} $b\leftarrow\min(2b,b_{\max})$
+\STATE apply $k'$ (reset counters) \textbf{or} decay $b$ after $T_{\text{decay}}$ stable steps
+\RETURN $(k,\varphi_k,P)$
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Baselines}
+\label{sec:baselines}
+To compare against the families of prior work, six modes are implemented inside the same renderer and share the same tiers and eviction path, so differences come from the decision rule only. \emph{off}: Brush unchanged, full detail. \emph{fixed:$f$}: constant fraction $f$. \emph{device-tier} (FLoD-style~\cite{seo2025flod}): chosen once from the GPU budget at the first sample ($\ge8$~GiB $\rightarrow$ 100\%, $\ge4\rightarrow$ 50\%, $\ge2\rightarrow$ 25\%, else 10\%). \emph{distance} (Octree-GS/LODGE-style~\cite{ren2025octreegs,kulhanek2025lodge}): fraction $d_0/d$ from the camera-to-scene-centre distance, snapped down to a tier. \emph{budget:$M$} (MoQSplat-style~\cite{artioli2026moqsplat}): a fixed memory budget of $M$~MB converted to a Gaussian count at 236~bytes per Gaussian for spherical-harmonics degree~3. \emph{thermal-step} (Unity Adaptive Performance-style~\cite{unityap}): one tier down after three samples at thermal state $\ge$ serious, one tier up after 100 samples nominal, at least 5~s between changes, and no other signal. The renderer shows a live overlay with the mode, detail, tier, pressure reason, GPU and system memory, thermal state and render time.
+
+\section{Experimental Setup}
+\label{sec:setup}
+\textbf{Device.} All results come from a single Apple M5 MacBook with 16~GB of unified memory, using Metal through wgpu/Burn. The Metal working-set budget is 12.71~GB. The macOS version used for the runs was not recorded.
+
+\textbf{Scenes.} Two pre-trained 3DGS scenes (30\,000 iterations) of the Mip-NeRF~360 dataset~\cite{barron2022mipnerf360}, obtained from~\cite{dylanebert3dgs}: bonsai with 1,244,819 Gaussians and bicycle with 6,131,954 Gaussians (4.9$\times$ larger). Both were importance-ordered with $\beta=0$.
+
+\textbf{Tier tables (headless).} A headless sweep renders every eighth camera of the scene at half native resolution (bonsai $1559\times1039$, 37 views; bicycle $2473\times1643$, 25 views), five timed renders after one warm-up per view and tier, taking the median. In \emph{slice} mode the full scene stays resident and each tier draws a slice; in \emph{resident} mode only the first $N_k$ Gaussians are uploaded. Quality is PSNR, SSIM and LPIPS (AlexNet)~\cite{zhang2018lpips} of each tier's render against the \emph{tier-0 render of the same view}, not against ground-truth photographs, so the metrics measure loss relative to full detail.
+
+\textbf{Live memory-pressure benchmark.} A harness launches each mode as a fresh Brush process with a static camera and forced continuous re-rendering, waits for a warm-up, then runs a memory-filling process that allocates incompressible random data in 256~MiB chunks until the kernel's free-memory percentage reaches a target (25\%) or a cap of 12~GB is reached, holds for 30~s, releases, and records a 30~s recovery period. Random data is needed because macOS compresses memory: allocating 6~GB of ones moved free memory by only 5--7\%. Modes run back to back, in a fixed order, on the same machine; the monitor log (100~ms) is the data source. In every run the memory filler hit its 12~GB cap before reaching 25\% free, so the benchmarks test warning-level pressure at roughly 26--34\% free memory (macOS pressure level 2), not 25\%. Quality during live runs is not measured on live frames: it is interpolated from the headless tier table at the detail fraction in use. Runs for bonsai used 15~s warm-up; bicycle used 40~s and was run on AC power under \texttt{caffeinate}. The bonsai benchmark ran on battery (60--64\%).
+
+\textbf{Upstream bug fix.} On the 6.13\,M-Gaussian scene, upstream Brush panicked on every load: the render actor read an empty scene slot while the slot was being refilled, and the UI then drew an empty view at 16.7~ms, which would have made a benchmark look smooth. We fixed it by clearing and refilling the slot atomically. This is a bug fix, not a contribution.
+
+\section{Results}
+\label{sec:results}
+
+\subsection{Detail tiers: quality, time and memory}
+Table~\ref{tab:tiers} and Fig.~\ref{fig:tiers} show the tier tables. Render time falls roughly in proportion to Gaussian count (bonsai 16.3 to 5.0~ms, bicycle 53.7 to 8.3~ms between 100\% and 10\%). Quality loss is mild at 75\% and 50\% (bicycle: 44.1 and 30.2~dB; SSIM 0.998 and 0.953) and then grows quickly; bicycle falls faster than bonsai below 50\% (35\%: 23.8 against 27.0~dB; 10\%: 14.3 against 18.5~dB). The per-view spread is not small: at 50\% on bonsai the mean PSNR is 31.3~dB but the worst view is 26.5~dB, and the strip in Fig.~\ref{fig:compare} shows that worst view as a pessimistic example.
+
+Memory behaves differently in the two modes. In slice mode memory does not fall with the tier (bonsai stays at 454--547~MB across all tiers, bicycle at 1.55--2.41~GB). In resident mode it does: bonsai falls from 487 to 285~MB at 50\% and 67~MB at 10\%; bicycle from 1886 to 1038~MB and 274~MB. Allocator in-use memory in resident mode scales linearly with the Gaussian count. This is the experimental basis for eviction rather than slicing.
+
+\begin{table*}[t]
+\centering
+\caption{Detail tiers on the M5 (headless, opacity order). Render time is the median over views of per-view medians (slice mode). Memory is the maximum Metal allocation over views in resident mode. Quality is relative to the tier-0 render.}
+\label{tab:tiers}
+\footnotesize\setlength{\tabcolsep}{3.2pt}
+\begin{tabular}{@{}c|rrrrrr|rrrrrr@{}}
+\toprule
+ & \multicolumn{6}{c|}{Bonsai (1.24\,M Gaussians)} & \multicolumn{6}{c}{Bicycle (6.13\,M Gaussians)} \\
+Tier & Gauss. & ms & MB & PSNR & SSIM & LPIPS & Gauss. & ms & MB & PSNR & SSIM & LPIPS \\
+\midrule
+1.00 & 1,244,819 & 16.3 & 487 & ref & 1 & 0 & 6,131,954 & 53.7 & 1886 & ref & 1 & 0 \\
+0.75 & 933,615 & 15.1 & 456 & 40.81 & 0.994 & 0.001 & 4,598,966 & 47.4 & 1536 & 44.13 & 0.998 & 0.002 \\
+0.50 & 622,410 & 11.4 & 285 & 31.34 & 0.939 & 0.029 & 3,065,977 & 32.8 & 1038 & 30.15 & 0.953 & 0.037 \\
+0.35 & 435,687 & 8.9 & 201 & 27.02 & 0.857 & 0.094 & 2,146,184 & 22.3 & 750 & 23.84 & 0.834 & 0.126 \\
+0.25 & 311,205 & 7.4 & 138 & 23.63 & 0.750 & 0.201 & 1,532,989 & 15.9 & 600 & 19.38 & 0.648 & 0.248 \\
+0.15 & 186,723 & 5.7 & 89 & 20.28 & 0.620 & 0.335 & 919,794 & 10.0 & 386 & 15.96 & 0.446 & 0.377 \\
+0.10 & 124,482 & 5.0 & 67 & 18.52 & 0.544 & 0.398 & 613,196 & 8.3 & 274 & 14.28 & 0.339 & 0.446 \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figs/tiers.pdf}
+\caption{Effect of the detail tier on quality, resident GPU memory and render time (headless, M5). The dotted line in the middle panel is proportional scaling.}
+\label{fig:tiers}
+\end{figure*}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figs/compare.png}
+\caption{Bonsai, a pessimistic view (the worst of 37 views at 50\%): 100\%, 50\%, 25\% and 10\% of Gaussians, with PSNR and SSIM against the 100\% render.}
+\label{fig:compare}
+\end{figure*}
+
+\subsection{Importance ordering}
+\label{sec:ordering}
+Fig.~\ref{fig:ordering} compares three orderings on bonsai at the same tiers. Opacity-only ordering ($\beta=0$) is 0.95 to 1.95~dB better than a LightGaussian-style opacity$\times$volume$^{0.1}$ score from 75\% to 15\% of Gaussians, and the two tie at 10\% (opacity-only is 0.15~dB lower in PSNR and 0.07 lower in SSIM there). A random order is 5.2 to 9.0~dB worse than opacity at every tier (at 50\%: 25.0 against 31.3~dB). Random order renders faster at the same count (9.9 against 11.4~ms at 50\%) because it produces fewer tile intersections (766,856 against 1,073,298): importance-ordered prefixes keep the larger, more opaque Gaussians. The generation procedure of the random order was not recorded. Bicycle was ordered by opacity only.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.9\columnwidth]{figs/ordering.pdf}
+\caption{Ordering comparison on bonsai (PSNR against the full-detail render).}
+\label{fig:ordering}
+\end{figure}
+
+\subsection{Live memory at fixed tiers}
+In a live viewer on bonsai (no pressure, same session, 5--18~s window), full detail used 541~MB of Metal allocation, 50\% used 332~MB (61\%) and 25\% used 222~MB (41\%). These ratios are higher than in the resident sweep because the live application also holds non-splat allocations such as the UI and back buffers.
+
+\subsection{Behaviour under memory pressure}
+Fig.~\ref{fig:timeline} and Table~\ref{tab:bench} show the live benchmarks. Achieved pressure was comparable across modes within each scene (bonsai: minimum free memory 30--32\%; bicycle: 26--31\%; macOS pressure level 2 in every mode).
+
+\begin{table*}[t]
+\centering
+\caption{Pressure phase of the live memory benchmarks (single run per mode). GPU = median Metal allocation. Quality is interpolated from the tier tables, not measured on live frames; for the policy it is the mean over the phase. Bicycle timings of budget and policy (\textdagger) coincide with unexplained wgpu validation errors (see text).}
+\label{tab:bench}
+\footnotesize\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}l|rrrrr|rrrrr@{}}
+\toprule
+ & \multicolumn{5}{c|}{Bonsai (pressure phase, 49--57 s long)} & \multicolumn{5}{c}{Bicycle (pressure phase, 47--53 s long)} \\
+Mode & Detail \% & GPU MB & Render p50 & UI p95 & PSNR & Detail \% & GPU MB & Render p50 & UI p95 & PSNR \\
+\midrule
+off & 100 & 558 & 5.0 & 3.7 & ref & 100 & 3516 & 7.7 & 25.0 & ref \\
+device-tier & 100 & 571 & 4.9 & 5.0 & ref & 100 & 3490 & 8.0 & 25.1 & ref \\
+distance & 100 & 571 & 4.8 & 5.1 & ref & 100 & 3490 & 9.4 & 27.8 & ref \\
+thermal-step & 100 & 571 & 4.7 & 4.9 & ref & 100 & 3490 & 8.2 & 25.1 & ref \\
+budget (150 / 950 MB) & 53.5 & 346 & 3.4 & 5.0 & 32.7 & 68.8 & 1358 & 7.0\textdagger & 16.7\textdagger & 40.7 \\
+\textbf{policy} & \textbf{54.1} (min 35) & \textbf{275} & 3.2 & 5.1 & 27.1 & \textbf{17.2} (min 10) & \textbf{451} & 4.2\textdagger & 23.4\textdagger & 14.5 \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figs/timeline.pdf}
+\caption{Live memory-pressure runs, full detail against the policy. Shaded: the period during which the memory-filling process holds memory. Left: bonsai. Right: bicycle, including the overreaction at about 42--45~s, where the policy falls to 10\% instead of stopping at the 35\% floor.}
+\label{fig:timeline}
+\end{figure*}
+
+\emph{Bonsai.} macOS pressure level 2 first appeared at 30.9~s. The policy lowered detail to tier~1 at 31.2~s, tier~2 at 31.7~s and tier~3 (35\%, the system-memory floor) at 32.2~s, with system memory as the only reason, and held it there for the whole pressure phase. The median GPU allocation fell from 571~MB to 275~MB (51.8\%; 50.7\% below full detail in the same phase), at an interpolated 27.1~dB PSNR, SSIM 0.90 and LPIPS 0.06. After release it climbed one tier per 3~s and reached full detail 8.6~s later. Without the floor, system-memory pressure alone drove the policy to 10\% in earlier ad hoc runs and it stayed there.
+
+\emph{Bicycle.} The policy reduced the GPU allocation from 3490~MB to 451~MB (87.1\% against its own calm phase, 87.2\% against full detail). It reached full detail again 17.8~s after release (one tier per 3~s). However, the reduction came at 10\% detail for most of the phase (interpolated PSNR 14.5~dB, SSIM 0.40, LPIPS 0.40), which is not the intended behaviour: see the next subsection.
+
+\emph{Baselines.} The fixed budget used less memory than full detail but was at reduced quality even when there was no pressure (53.5\% on bonsai during calm and recovery phases, at an interpolated 32.7~dB), whereas the policy held 100\% until pressure appeared. The device-tier, distance and thermal-step baselines never changed detail: device-tier picks 100\% because the M5 budget (11.84~GiB) exceeds 8~GiB, the benchmark camera is static so the distance ratio stays 1, and the thermal state never exceeded ``fair''. They are behaviourally identical to full detail in these benchmarks. We therefore cannot claim that the policy beats them; the runs show only that they, by design, ignore memory pressure.
+
+\subsection{An overreaction on the larger scene}
+\label{sec:overreaction}
+On bicycle, system-memory pressure first appeared at 42.0~s. The policy chose tier~1 at 42.3~s for system memory, as intended. During the memory allocation the renderer then logged a burst of slow renders (33.3~ms, 246~ms, 28.5~ms, then 31--60~ms between 42.4 and 43.2~s). With thermal state ``fair'' and a smoothed render time above 16.7~ms, the policy classified this as thermal plus frame-time pressure, which is not restricted by the system-memory floor, and walked from tier~1 to tier~6 (10\%) in 2.9~s. System-memory pressure then held it at tier~6, because the floor limits downgrades but does not raise detail back to the floor. This is a misattribution of a stall caused by the memory-filling process, and the bicycle quality cost in Table~\ref{tab:bench} is therefore not representative of the intended design (which would stop at 35\%, about 23.8~dB on this scene). The intended fix is to require a sustained slow-frame window rather than a smoothed value that a short burst can cross, and to raise detail to the floor under system-memory-only pressure; this was not implemented before the code was frozen, and the unit tests do not cover it.
+
+\subsection{Thermal observation (preliminary)}
+\label{sec:thermal}
+A single 15-minute run of bonsai at full detail on AC power showed render time rising from 3.5~ms (minutes 0--3) to 4.2--4.5~ms from minute 5 (a rise of about 25\%), with the fraction of 100~ms samples with UI frame time above 20~ms rising from 13--22\% to 63--83\%. macOS reported ``fair'' from 173~s and never reached ``serious''. This motivates treating ``fair'' plus slow frames as a thermal signal. It is correlational, was recorded before the App Nap opt-out was added (so it may be confounded), had no GPU clock or power data, and was not repeated. We do not claim a measured thermal adaptation result.
+
+\section{Discussion and Limitations}
+\label{sec:limits}
+We list the limits of the evidence plainly, because several of them determine what the paper may claim.
+
+\begin{enumerate}
+\item \emph{Single device.} Every measurement is from one Apple M5 with 16~GB of unified memory. The Windows backend was never compiled or run, and no discrete-GPU results exist. Nothing here shows cross-device behaviour, although the controller is device-agnostic by design.
+\item \emph{No smoothness benefit was shown.} On the M5 the full-detail baseline did not stutter under the pressure we could induce (bonsai off: UI p95 3.7~ms; bicycle off: UI p95 25.0~ms with 0.64\% of samples above 33~ms against 0.30\% in its calm phase). The benefit shown is a smaller footprint at a measured quality cost, not a smoother experience.
+\item \emph{Headroom signal not exercised.} Because Metal headroom is per-process on Apple Silicon, no run ever approached the 10\% headroom threshold: the largest allocation observed was 6101~MiB against a budget of 12,124~MiB. All policy reactions in the benchmarks were to system-memory pressure (and, wrongly, to thermal plus frame time in one run). The power rule never triggered either.
+\item \emph{Thermal evidence is weak} (Section~\ref{sec:thermal}).
+\item \emph{Pressure realism.} The memory filler hit its cap before the 25\% target, so only warning-level pressure was tested.
+\item \emph{Single runs, fixed order.} Each mode ran once per scene, in a fixed order, without repetition or confidence intervals. In the bicycle benchmark the thermal state went from nominal to fair after the first run and render time crept up from 7.6 to 9.7~ms across modes, so render-time differences of 1--2~ms between modes are within this drift.
+\item \emph{Quality is interpolated.} Live quality is read off the headless tier table at fixed views, not measured on live frames; budget-mode quality is interpolated linearly between tiers.
+\item \emph{Unexplained validation errors.} The bicycle budget and policy runs logged wgpu validation errors (``Too many bindings of type StorageBuffers'', 6 and 36 occurrences) while reduced Gaussian sets were uploaded. Rendering continued, but we did not investigate the effect, so we do not draw conclusions from the bicycle reduced-tier timings.
+\item \emph{Uncalibrated policy.} The thresholds in Table~\ref{tab:constants} are first guesses. The policy runs inside the UI loop and stops deciding when the window is hidden, as does the renderer.
+\item \emph{Quality at low tiers is poor,} because the importance score is view-independent and uses opacity only.
+\item \emph{Literature.} Some comparators are unreviewed 2026 preprints~\cite{artioli2026moqsplat,zhu2026atlas,maliukov2026gaussanything,talha2026splatstream}; we did not read the budget-based section of~\cite{milef2025clod} or the runtime management section of~\cite{zhu2026atlas} in full, and the list of papers citing~\cite{tajwar2026pressure} could not be retrieved. The niche should be re-checked before submission.
+\end{enumerate}
+
+\emph{Future work.} (i) Fix the overreaction: require a sustained slow-frame window before treating ``fair'' plus render time as thermal pressure, raise to the floor under system-only pressure, and add a regression test. (ii) Stronger pressure, or a weaker device, to test whether adaptation avoids stutter. (iii) Windows and discrete-GPU evaluation with the existing DXGI/NVML backend and a VRAM-filling tool. (iv) Sustained thermal runs for every mode and on-battery runs. (v) A view-dependent importance score to improve low-tier quality. (vi) Repeated, order-randomised runs with confidence intervals. (vii) Running the policy on its own thread.
+
+\section{Conclusion}
+We presented a 3DGS renderer that closes the loop on the device: a monitor reads memory, thermal and power state, a hysteresis policy maps it to an importance-ordered detail tier, and evicted Gaussians are released from GPU memory. On an Apple M5, under induced system-memory pressure, the renderer reduced GPU memory by 50.7\% (bonsai) and 87.2\% (bicycle), returned to full detail within 8.6 and 17.8~s of release, and showed that opacity-ordered prefixes degrade far more gracefully than random ones. It also exposed the limits of the first implementation: a single-sample misattribution that dropped bicycle to 10\% detail, thermal and power paths that were not exercised, no demonstrated smoothness benefit, and a single device. We believe these are fair starting points for a resource-pressure-aware 3DGS renderer, and we have listed what is needed to test the remaining claims.
+
+\section*{Acknowledgment}
+This work builds on the open-source Brush renderer by Arthur Brussee and on pre-trained scenes published by the dylanebert/3dgs dataset. The code is at \url{https://github.com/manishtandurkar/adaptive-3dgs}.
+
+\bibliographystyle{ieeetr}
+\bibliography{refs}
+
+\end{document}
