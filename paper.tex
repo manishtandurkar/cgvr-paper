@@ -34,6 +34,12 @@
     T\kern-.1667em\lower.7ex\hbox{E}\kern-.125emX}}
 \hyphenation{Gauss-ians}
 
+% Fixed gap between author biographies (template stretches them to fill the column)
+\usepackage{etoolbox}
+\makeatletter
+\expandafter\patchcmd\csname\string\IEEEbiography\endcsname{plus 1fil}{plus 0pt}{}{\PackageWarning{paper}{bio patch failed}}
+\makeatother
+
 \begin{document}
 
 \history{Date of publication xxxx 00, 0000, date of current version xxxx 00, 0000.}
@@ -113,13 +119,13 @@ The methods surveyed in~\cite{bagdasarian2024zip} and LightGaussian~\cite{fan202
 Tajwar et al.~\cite{tajwar2026pressure} simulate four different classes of GPUs on one RTX~4090 with power and clock limits, and report frame rate and memory and power consumption at four hand-selected LOD levels (0.58--3.45\,M Gaussians). An emulated RTX~3050 drops from 45.8~FPS at 0.58\,M Gaussians to 19.7~FPS at 3.45\,M. The LOD for them is selected manually, all layers are pre-loaded and they state that prediction of LOD is something they want to work on in the future. Nothing adapts at runtime, so this is our motivation but not our method.
 
 \subsection{Network- and visibility-adaptive streaming and LOD}
-LapisGS~\cite{shi2025lapisgs}, CAGS~\cite{yin2026cags} and SplatStream~\cite{talha2026splatstream} select the layers by bandwidth of the network. Others opt for detail based on the camera, projected size, or visibility (Octree-GS~\cite{ren2025octreegs}, Hierarchical 3DGS~\cite{kerbl2024hier}, LODGE~\cite{kulhanek2025lodge}, Voyager~\cite{liu2025voyager}, Atlas~\cite{zhu2026atlas} and out-of-core system by Windisch et al.~\cite{windisch2026lod}), while VRSplat~\cite{tu2025vrsplat} uses gaze. Some of these are for memory-limited devices, but none of them read a device state signal. As Windisch et al. point out, there are still fundamental limitations to rendering, given that GPU memory is required to store all visible chunks at once.
+LapisGS~\cite{shi2025lapisgs}, CAGS~\cite{yin2026cags} and SplatStream~\cite{talha2026splatstream} select the layers by bandwidth of the network. Others opt for detail based on the camera, projected size, or visibility (Octree-GS~\cite{ren2025octreegs}, Hierarchical 3DGS~\cite{kerbl2024hier}, LODGE~\cite{kulhanek2025lodge}, Voyager~\cite{liu2025voyager} and Atlas~\cite{zhu2026atlas}). Some of these are for memory-limited devices, but none of them read a device state signal.
 
 \subsection{Fixed-budget and device-tier methods}
-These are the closest competitors. FLoD~\cite{seo2025flod} enables a user to draw at a level selected for the memory class of the hardware GPU (tested on a laptop GPU with 2~GB of memory) and fixed once for each device. In MoQSplat~\cite{artioli2026moqsplat}, the enhancement layers are moved out of the memory when the splat footprint exceeds $0.9\,M_{\max}$, while $M_{\max}$ is a fixed memory budget and free memory of the device is not checked. In the case of GaussAnything~\cite{maliukov2026gaussanything} the work allowance per frame is adjusted to take into account recent slack in the display, but the Gaussian budget remains fixed, which is why we treat frame time as only a supporting input. Milef et al.~\cite{milef2025clod} order splats so that any level of detail (LOD) is just the first $N$ splats and refer to budget-based rendering; we did not read the entire text of the budget-based section, but the $N$ seems to be fixed by the user. RAVE~\cite{tran2025rave} chooses a rate per deployment. NeRFlex~\cite{wang2025nerflex} is resource-aware and is configured offline.
+These are the closest competitors. FLoD~\cite{seo2025flod} enables a user to draw at a level selected for the memory class of the hardware GPU (tested on a laptop GPU with 2~GB of memory) and fixed once for each device. In MoQSplat~\cite{artioli2026moqsplat}, the enhancement layers are moved out of the memory when the splat footprint exceeds $0.9\,M_{\max}$, while $M_{\max}$ is a fixed memory budget and free memory of the device is not checked. In the case of GaussAnything~\cite{maliukov2026gaussanything} the work allowance per frame is adjusted to take into account recent slack in the display, but the Gaussian budget remains fixed, which is why we treat frame time as only a supporting input. Milef et al.~\cite{milef2025clod} order splats so that any level of detail (LOD) is just the first $N$ splats and refer to budget-based rendering; we did not read the entire text of the budget-based section, but the $N$ seems to be fixed by the user.
 
 \subsection{Power, thermal and mobile rendering}
-PowerGS~\cite{lin2025powergs} reduces the display and rendering power of the model off-line. Mobile-GS~\cite{du2026mobilegs} reports that the Snapdragon 8~Gen~3 drops from 127~FPS at cold start to 74~FPS at thermally throttled steady state and does not adapt to it, while WebSplatter~\cite{han2026websplatter} statically lowers memory to avoid browser crashes. Outside 3DGS, thermal adaptation is achieved by adapting scalers such as LOD bias based on the device thermal warning level and trend (Unity Adaptive Performance,~\cite{unityap}); selecting the video quality level of virtual reality displays from device thermal monitoring (US Patent 10,491,711,~\cite{patent10491711}); and managing the CPU--GPU frequency based on a thermal constraint (Prakash et al.,~\cite{prakash2016thermal}). Bhat et al. demonstrate that throttling significantly reduces the framerate for one game from 35 to 23~FPS (34\%) on a commercial phone~\cite{bhat2019power}. The mechanism itself is something which was established in these works; what is new here is using a 3DGS representation, as well as driving it from live memory state.
+PowerGS~\cite{lin2025powergs} reduces the display and rendering power of the model off-line. Mobile-GS~\cite{du2026mobilegs} reports that the Snapdragon 8~Gen~3 drops from 127~FPS at cold start to 74~FPS at thermally throttled steady state and does not adapt to it. Outside 3DGS, thermal adaptation is achieved by adapting scalers such as LOD bias based on the device thermal warning level and trend (Unity Adaptive Performance,~\cite{unityap}); selecting the video quality level of virtual reality displays from device thermal monitoring (US Patent 10,491,711,~\cite{patent10491711}); and managing the CPU--GPU frequency based on a thermal constraint (Prakash et al.,~\cite{prakash2016thermal}). The mechanism itself is something which was established in these works; what is new here is using a 3DGS representation, as well as driving it from live memory state.
 
 \section{System Design}
 \label{sec:system}
@@ -394,7 +400,7 @@ This work is based on the open source Brush renderer from Arthur Brussee and pre
 
 
 \begin{IEEEbiography}[{\includegraphics[width=1in,height=1.25in,clip,keepaspectratio]{photos/ManishT.jpg}}]{Manish Tandurkar}
-is currently pursuing the B.E. degree in computer science and engineering at RV College of Engineering, Bengaluru, India. He designed the overall architecture of the resource-pressure-aware renderer, built the Rust resource monitor and its macOS backend, including the Metal headroom measurement and the App Nap opt-out, and integrated the monitor and the decision policy into the Brush renderer. His research interests include real-time rendering, 3D Gaussian Splatting, and systems software for graphics.
+is currently pursuing the B.E. degree in computer science and engineering at RV College of Engineering, Bengaluru, India. He designed the overall architecture of the resource-pressure-aware renderer, built the Rust resource monitor and its macOS backend, and integrated the monitor and the decision policy into the Brush renderer. His research interests include real-time rendering, 3D Gaussian Splatting, and systems software for graphics.
 \end{IEEEbiography}
 
 \begin{IEEEbiography}[{\includegraphics[width=1in,height=1.25in,clip,keepaspectratio]{photos/ManishHP.jpeg}}]{Manish H Parashar}
@@ -407,9 +413,7 @@ is currently pursuing the B.E. degree in computer science and engineering at RV 
 
 
 \begin{IEEEbiography}[{\includegraphics[width=1in,height=1.25in,clip,keepaspectratio]{photos/Srividya.jpg}}]{Srividya M S}
-received the Ph.D. degree and is currently an Associate Professor with the Department of Computer Science and Engineering, RV College of Engineering, Bengaluru, India. She mentored and guided this work, shaping the problem formulation and the evaluation methodology, reviewing the experimental design and results, and supervising the preparation of the manuscript. Her research interests include computer vision, deep learning, and machine learning.
+received the Ph.D. degree and is currently an Associate Professor with the Department of Computer Science and Engineering, RV College of Engineering, Bengaluru, India. She mentored and guided this work, shaping the problem formulation and the evaluation methodology, reviewing the experimental design and results, and supervising the preparation of the manuscript. Her research interests include computer vision, deep learning, and machine learning.\EOD
 \end{IEEEbiography}
-
-\EOD
 
 \end{document}
