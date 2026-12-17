@@ -1,4 +1,4 @@
-\documentclass[conference]{IEEEtran}
+\documentclass{ieeeaccess}
 \IEEEoverridecommandlockouts
 \usepackage{cite}
 \usepackage{amsmath,amssymb,amsfonts}
@@ -6,53 +6,59 @@
 \usepackage{algorithmic}
 \usepackage{graphicx}
 \usepackage{textcomp}
+\usepackage{bm}
+\makeatletter
+\AtBeginDocument{\DeclareMathVersion{bold}
+\SetSymbolFont{operators}{bold}{T1}{times}{b}{n}
+\SetSymbolFont{NewLetters}{bold}{T1}{times}{b}{it}
+\SetMathAlphabet{\mathrm}{bold}{T1}{times}{b}{n}
+\SetMathAlphabet{\mathit}{bold}{T1}{times}{b}{it}
+\SetMathAlphabet{\mathbf}{bold}{T1}{times}{b}{n}
+\SetMathAlphabet{\mathtt}{bold}{OT1}{pcr}{b}{n}
+\SetSymbolFont{symbols}{bold}{OMS}{cmsy}{b}{n}
+\renewcommand\boldmath{\@nomath\boldmath\mathversion{bold}}}
+\makeatother
 \usepackage{xcolor}
 \usepackage{booktabs}
 \usepackage{url}
+\def\UrlBreaks{\do\/\do-}
+% ieeeaccess.cls redefines \year, which pgf needs as the TeX primitive
+\let\accessyear\year
+\protected\def\year{\pdfprimitive\year}
 \usepackage{tikz}
 \usetikzlibrary{arrows.meta,positioning,fit,calc}
+\let\year\accessyear
+% xcolor (loaded by TikZ) cannot use the class's Pantone spot color, so use its CMYK equivalent
+\definecolor{accessblue}{cmyk}{1,0.3,0,0.2}
 \def\BibTeX{{\rm B\kern-.05em{\sc i\kern-.025em b}\kern-.08em
     T\kern-.1667em\lower.7ex\hbox{E}\kern-.125emX}}
 \hyphenation{Gauss-ians}
 
 \begin{document}
 
+\history{Date of publication xxxx 00, 0000, date of current version xxxx 00, 0000.}
+\doi{10.1109/ACCESS.2024.0429000}
+
 \title{Resource-Pressure-Aware Adaptive Rendering for 3D Gaussian Splatting on Memory-Constrained Devices}
 
-\author{\IEEEauthorblockN{1\textsuperscript{st} Manish Tandurkar}
-\IEEEauthorblockA{\textit{Dept. of Computer Science and Engineering} \\
-\textit{RV College of Engineering}\\
-Bangalore, India \\
-manishtandurkar.cs23@rvce.edu.in}
-\and
-\IEEEauthorblockN{2\textsuperscript{nd} Manish H Parashar}
-\IEEEauthorblockA{\textit{Dept. of Computer Science and Engineering} \\
-\textit{RV College of Engineering}\\
-Bangalore, India \\
-manishhparashar.cs23@rvce.edu.in}
-\and
-\IEEEauthorblockN{3\textsuperscript{rd} Nikhil N Bharadwaj}
-\IEEEauthorblockA{\textit{Dept. of Computer Science and Engineering} \\
-\textit{RV College of Engineering}\\
-Bangalore, India \\
-nikhilnb.cs23@rvce.edu.in}
-\and
-\IEEEauthorblockN{4\textsuperscript{th} Dr. Srividya M S}
-\IEEEauthorblockA{\textit{Dept. of Computer Science and Engineering} \\
-\textit{RV College of Engineering}\\
-Bangalore, India \\
-srividyams@rvce.edu.in}
-}
+\author{\uppercase{Manish Tandurkar}\authorrefmark{1}, \uppercase{Manish H Parashar}\authorrefmark{1}, \uppercase{Nikhil N Bharadwaj}\authorrefmark{1}, AND \uppercase{Dr. Srividya M S}\authorrefmark{1}}
+\address[1]{Dept. of Computer Science and Engineering, RV College of Engineering, Bangalore, India (e-mail: manishtandurkar.cs23@rvce.edu.in; manishhparashar.cs23@rvce.edu.in; nikhilnb.cs23@rvce.edu.in; srividyams@rvce.edu.in)}
 
-\maketitle
+\markboth
+{Tandurkar \headeretal: Resource-Pressure-Aware Adaptive Rendering for 3D Gaussian Splatting on Memory-Constrained Devices}
+{Tandurkar \headeretal: Resource-Pressure-Aware Adaptive Rendering for 3D Gaussian Splatting on Memory-Constrained Devices}
 
 \begin{abstract}
-The 3D Gaussian Splatting (3DGS) technique can generate photorealistic scenes with millions of Gaussian primitives, and a high quality scene can take up several gigabytes of GPU memory. Ways to reduce detail are either fixed beforehand or based on something other than the device: offline compression, network-driven streaming, view-dependent level of detail (LOD), or developer driven budget. We introduce a resource-pressure-aware 3DGS renderer which quantifies the amount of available resources on the device during rendering (GPU memory headroom, system memory pressure, thermal and power state, and render time) and dynamically adjusts the number of Gaussians it renders and keeps resident in real-time. Scenes are reordered offline according to their importance so that a lower detail tier is just the first $N$ Gaussians. A Rust resource monitor polls the operating system every 100~ms, and a C++ decision policy with hysteresis, called over a foreign-function interface, decides between seven tiers. Evicted Gaussians are not simply dropped, but actually removed from the GPU memory. The system is implemented on top of the open source Brush renderer, and evaluated on an Apple M5 with 16\,GB of unified memory on two Mip-NeRF~360 scenes (bonsai, 1.24\,M Gaussians; bicycle, 6.13\,M). The policy was able to save 50.7\% and 87.2\% of GPU memory usage for bonsai and bicycle respectively, compared to full detail, when induced system-memory pressure was applied, and it restored to full detail 8.6~s and 17.8~s after the pressure was removed at a measured cost in quality. Here too, we can report what we lacked in the evidence: we could not get this device to stutter at full detail under the pressure that we could apply, the thermal and power paths were not tested on this device, and the policy overreacted once on the larger scene. To our knowledge this is the first 3DGS renderer that dynamically adjusts its Gaussian budget or LOD level according to device state, not to some pre-defined budget set by the developer or based on viewpoint or network bandwidth.
+3D Gaussian Splatting can generate photorealistic scenes with millions of Gaussian primitives, and a high quality scene can take up several gigabytes of graphics memory. Ways to reduce detail are either fixed beforehand or based on something other than the device: offline compression, network-driven streaming, view-dependent level of detail, or a developer driven budget. We introduce a resource-pressure-aware Gaussian Splatting renderer which measures device resources during rendering (graphics memory headroom, system memory pressure, thermal and power state, and render time) and adjusts the number of Gaussians it renders and keeps resident in real time. Scenes are reordered offline according to their importance so that a lower detail tier is the first $N$ Gaussians. A decision policy with hysteresis chooses between seven tiers from samples taken every 100 milliseconds. Built on the open source Brush renderer, the system was evaluated on an Apple M5 with 16 gigabytes of unified memory on two scenes, bonsai and bicycle. Under induced system-memory pressure, the policy saved 50.7\% and 87.2\% of graphics memory respectively, compared to full detail, and returned to full detail 8.6 and 17.8 seconds after the pressure was released, at a measured cost in quality. We also report the limits of the evidence: we could not get this device to stutter at full detail, the thermal and power paths were not tested, and the policy overreacted once on the larger scene. To our knowledge this is the first Gaussian Splatting renderer that adjusts its Gaussian budget according to device state.
 \end{abstract}
 
-\begin{IEEEkeywords}
-3D Gaussian Splatting, level of detail, adaptive rendering, resource-constrained devices, GPU memory, runtime control
-\end{IEEEkeywords}
+\begin{keywords}
+3D Gaussian Splatting, adaptive rendering, GPU memory, level of detail, resource-constrained devices, runtime control.
+\end{keywords}
+
+\titlepgskip=-15pt
+
+\maketitle
 
 \section{Introduction}
 3D Gaussian Splatting (3DGS)~\cite{kerbl3dgs} is an approach that models a scene with millions of anisotropic Gaussians that are rendered in real time. The quality is high, but so is the footprint: The bicycle scene in this paper has 6.13 million Gaussians and it requires around 1.9~GB of GPU memory for a half-resolution headless render and around 3.5~GB of GPU memory for our live viewer. The rendering workstation GPUs on which 3DGS is typically displayed are much more capable to hold such scenes than the GPUs found on laptops, headsets, phones and older GPUs, and the memory available to a renderer on such a device varies with time: other programs can allocate and free memory, and increases in sustained load will alter both clock speed and thermal state of the GPU.
@@ -80,7 +86,7 @@ The literature is broken down according to what the detail decision adapts to. A
 \caption{Closest related work, by what the detail decision adapts to. ``Runtime'' means the decision changes while rendering.}
 \label{tab:related}
 \small
-\begin{tabular}{@{}p{6.3cm}p{2.3cm}p{4.6cm}p{3.6cm}@{}}
+\begin{tabular}{@{}p{6.0cm}p{2.3cm}p{4.6cm}p{3.6cm}@{}}
 \toprule
 Method & Runtime? & Signal used & Budget source \\
 \midrule
@@ -318,7 +324,7 @@ The live benchmarks are displayed in Fig.~\ref{fig:timeline} and Table~\ref{tab:
 
 \begin{table*}[t]
 \centering
-\caption{Pressure phase of the live memory benchmarks (single run per mode). GPU = median Metal allocation. Quality is interpolated from the tier tables, not measured on live frames; for the policy it is the mean over the phase. Bicycle timings of budget and policy (\textdagger) coincide with unexplained wgpu validation errors (see text).}
+\caption{Pressure phase of the live memory benchmarks (single run per mode). GPU = median Metal allocation. Quality is interpolated from the tier tables, not measured on live frames; for the policy it is the mean over the phase. Bicycle timings of budget and policy ($\dagger$) coincide with unexplained wgpu validation errors (see text).}
 \label{tab:bench}
 \footnotesize\setlength{\tabcolsep}{4pt}
 \begin{tabular}{@{}l|rrrrr|rrrrr@{}}
@@ -330,8 +336,8 @@ off & 100 & 558 & 5.0 & 3.7 & ref & 100 & 3516 & 7.7 & 25.0 & ref \\
 device-tier & 100 & 571 & 4.9 & 5.0 & ref & 100 & 3490 & 8.0 & 25.1 & ref \\
 distance & 100 & 571 & 4.8 & 5.1 & ref & 100 & 3490 & 9.4 & 27.8 & ref \\
 thermal-step & 100 & 571 & 4.7 & 4.9 & ref & 100 & 3490 & 8.2 & 25.1 & ref \\
-budget (150 / 950 MB) & 53.5 & 346 & 3.4 & 5.0 & 32.7 & 68.8 & 1358 & 7.0\textdagger & 16.7\textdagger & 40.7 \\
-\textbf{policy} & \textbf{54.1} (min 35) & \textbf{275} & 3.2 & 5.1 & 27.1 & \textbf{17.2} (min 10) & \textbf{451} & 4.2\textdagger & 23.4\textdagger & 14.5 \\
+budget (150 / 950 MB) & 53.5 & 346 & 3.4 & 5.0 & 32.7 & 68.8 & 1358 & 7.0$\dagger$ & 16.7$\dagger$ & 40.7 \\
+\textbf{policy} & \textbf{54.1} (min 35) & \textbf{275} & 3.2 & 5.1 & 27.1 & \textbf{17.2} (min 10) & \textbf{451} & 4.2$\dagger$ & 23.4$\dagger$ & 14.5 \\
 \bottomrule
 \end{tabular}
 \end{table*}
@@ -372,7 +378,7 @@ Limits of evidence are clearly stated because some of them are relevant to what 
 \item \emph{Unexplained validation errors.} While uploading reduced Gaussian sets, the bicycle budget and policy threw some wgpu validation errors: ``Too many bindings of type StorageBuffers'', 6 and 36 times respectively. Rendering continued, and we did not explore the effect, so we are not making any conclusions on the bicycle reduced tiers.
 \item \emph{Uncalibrated policy.} The thresholds in Table~\ref{tab:constants} should be considered first estimates only. The policy runs inside the UI loop and does not make decisions when the window is hidden (as does the renderer).
 \item \emph{Quality is very low at low tiers} as it is view independent and uses opacity only.
-\item \emph{Literature.} Some comparators are unreviewed 2026 preprints~\cite{artioli2026moqsplat,zhu2026atlas,maliukov2026gaussanything,talha2026splatstream}. We did not read the budget-based section of~\cite{milef2025clod} or the runtime management section of~\cite{zhu2026atlas} in full, and the list of papers that cite~\cite{tajwar2026pressure} was not retrieved. The niche should be re-checked before submission.
+\item \emph{Literature.} Some comparators are unreviewed 2026 preprints~\cite{artioli2026moqsplat,zhu2026atlas,maliukov2026gaussanything,talha2026splatstream}. We did not read the budget-based section of~\cite{milef2025clod} or the runtime management section of~\cite{zhu2026atlas} in full, and the list of papers that cite~\cite{tajwar2026pressure} was not retrieved.
 \end{enumerate}
 
 \emph{Future work.} (i) Fix the overreaction: require a sustained window of slow frames before treating it as thermal pressure, raise detail to the floor under system-only pressure and add a regression test. (ii) Higher pressures or weaker devices to see if adaptation is able to avoid stuttering. (iii) Evaluation on Windows and discrete GPUs with the existing DXGI/NVML backend and a VRAM-filling tool. (iv) Continuous thermal runs: for each mode and for on-battery runs. (v) View-dependent importance score to enhance low-tier quality. (vi) Repeated, order-randomised runs with confidence intervals. (vii) Running the policy on its own thread.
@@ -385,5 +391,25 @@ This work is based on the open source Brush renderer from Arthur Brussee and pre
 
 \bibliographystyle{IEEEtran}
 \bibliography{refs}
+
+
+\begin{IEEEbiography}[{\includegraphics[width=1in,height=1.25in,clip,keepaspectratio]{photos/ManishT.jpg}}]{Manish Tandurkar}
+is currently pursuing the B.E. degree in computer science and engineering at RV College of Engineering, Bengaluru, India. He designed the overall architecture of the resource-pressure-aware renderer, built the Rust resource monitor and its macOS backend, including the Metal headroom measurement and the App Nap opt-out, and integrated the monitor and the decision policy into the Brush renderer. His research interests include real-time rendering, 3D Gaussian Splatting, and systems software for graphics.
+\end{IEEEbiography}
+
+\begin{IEEEbiography}[{\includegraphics[width=1in,height=1.25in,clip,keepaspectratio]{photos/ManishHP.jpeg}}]{Manish H Parashar}
+is currently pursuing the B.E. degree in computer science and engineering at RV College of Engineering, Bengaluru, India. He implemented the C++ decision policy with its hysteresis state machine and C interface, the Rust foreign-function bindings and their unit tests, and the offline importance-ordering tool that produces the detail tiers. His research interests include adaptive systems, control policies, and computer graphics.
+\end{IEEEbiography}
+
+\begin{IEEEbiography}[{\includegraphics[width=1in,height=1.25in,clip,keepaspectratio]{photos/Nikhil.jpeg}}]{Nikhil N Bharadwaj}
+is currently pursuing the B.E. degree in computer science and engineering at RV College of Engineering, Bengaluru, India. He built the benchmark harness and the memory-filling tool, implemented the baseline modes, ran the headless tier sweeps and the live memory-pressure benchmarks, and analyzed the results reported in this paper. His research interests include performance evaluation, GPU computing, and rendering systems.
+\end{IEEEbiography}
+
+
+\begin{IEEEbiography}[{\includegraphics[width=1in,height=1.25in,clip,keepaspectratio]{photos/Srividya.jpg}}]{Srividya M S}
+received the Ph.D. degree and is currently an Associate Professor with the Department of Computer Science and Engineering, RV College of Engineering, Bengaluru, India. She mentored and guided this work, shaping the problem formulation and the evaluation methodology, reviewing the experimental design and results, and supervising the preparation of the manuscript. Her research interests include computer vision, deep learning, and machine learning.
+\end{IEEEbiography}
+
+\EOD
 
 \end{document}
